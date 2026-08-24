@@ -59,10 +59,10 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
     var error by mutableStateOf<String?>(null); private set
     var settings by mutableStateOf(store.settings()); private set
 
-    fun importImage(uri: Uri) = viewModelScope.launch {
+    fun importScheduleFile(uri: Uri) = viewModelScope.launch {
         loading = true; error = null
         runCatching { AiScheduleClient(getApplication()).extract(uri, settings) }
-            .onSuccess { preview = it; if (it.isEmpty()) error = "图片中没有识别到日程" }
+            .onSuccess { preview = it; if (it.isEmpty()) error = "文件中没有识别到日程" }
             .onFailure { error = it.message ?: "识别失败" }
         loading = false
     }
@@ -113,7 +113,7 @@ class MainActivity : ComponentActivity() {
     var showSettings by remember { mutableStateOf(false) }
     var showActions by remember { mutableStateOf(false) }
     var showChat by remember { mutableStateOf(false) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { it?.let(vm::importImage) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::importScheduleFile) }
     LaunchedEffect(vm.preview.isNotEmpty()) { if (vm.preview.isNotEmpty()) showChat = false }
     Scaffold(containerColor = Color.White,
         topBar = { CalendarTopBar(vm, onSettings = { showSettings = true }) },
@@ -136,7 +136,7 @@ class MainActivity : ComponentActivity() {
     vm.error?.let { ErrorDialog(it, vm::clearError) }
     if (showSettings) SettingsDialog(vm.settings, { vm.updateSettings(it); showSettings = false }, { showSettings = false })
     if (showActions) ScheduleActionsDialog(
-        photo = { showActions = false; picker.launch("image/*") },
+        file = { showActions = false; picker.launch(arrayOf("image/*", "application/pdf")) },
         chat = { showActions = false; showChat = true },
         dismiss = { showActions = false }
     )
@@ -174,7 +174,7 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
 @Composable private fun DayView(date: LocalDate, events: List<CalendarEvent>) {
     val dayEvents = events.filter { it.start.toLocalDate() == date }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 100.dp)) {
-        if (dayEvents.isEmpty()) item { EmptyState("今天还没有安排", "点“图片排程”，把截图或邀请函交给小秘") }
+        if (dayEvents.isEmpty()) item { EmptyState("今天还没有安排", "点“图片 / PDF 排程”，把截图、邀请函或 PDF 交给小秘") }
         items(dayEvents) { EventCard(it) }
         items((0..23).filter { hour -> dayEvents.none { it.start.hour == hour } }) { hour ->
             Row(Modifier.fillMaxWidth().height(42.dp), verticalAlignment = Alignment.Top) {
@@ -253,13 +253,13 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
 @Composable private fun EmptyState(title: String, subtitle: String) { Column(Modifier.fillMaxWidth().padding(vertical = 58.dp), horizontalAlignment = Alignment.CenterHorizontally) {
     Icon(Icons.Default.EventAvailable, null, tint = Accent, modifier = Modifier.size(44.dp)); Spacer(Modifier.height(12.dp)); Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold); Text(subtitle, color = Muted, textAlign = TextAlign.Center, modifier = Modifier.padding(10.dp)) } }
 
-@Composable private fun LoadingDialog() = AlertDialog(onDismissRequest = {}, confirmButton = {}, title = { Text("小秘正在看图…") }, text = { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(28.dp), color = Accent); Spacer(Modifier.width(14.dp)); Text("识别日期、时间和地点，完成后模型会自动卸载。") } })
+@Composable private fun LoadingDialog() = AlertDialog(onDismissRequest = {}, confirmButton = {}, title = { Text("小秘正在读取文件…") }, text = { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(28.dp), color = Accent); Spacer(Modifier.width(14.dp)); Text("PDF 会在手机本地逐页转成清晰图片，再识别日期、时间和地点。") } })
 
-@Composable private fun ScheduleActionsDialog(photo: () -> Unit, chat: () -> Unit, dismiss: () -> Unit) = AlertDialog(
+@Composable private fun ScheduleActionsDialog(file: () -> Unit, chat: () -> Unit, dismiss: () -> Unit) = AlertDialog(
     onDismissRequest = dismiss,
     title = { Text("让小秘帮你排程") },
     text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        ScheduleAction(Icons.Default.PhotoCamera, "照片排程", "上传截图、海报或邀请函", photo)
+        ScheduleAction(Icons.Default.UploadFile, "图片 / PDF 排程", "上传截图、海报、邀请函或 PDF", file)
         ScheduleAction(Icons.Default.ChatBubble, "对话排程", "像聊天一样告诉我你的安排", chat)
         Text("两种方式都会先让你确认，再保存并设置 10 分钟前提醒。", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
     } },
