@@ -1,0 +1,326 @@
+package com.mishu.calendar
+
+import android.Manifest
+import android.app.Application
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.launch
+import java.time.*
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.time.temporal.TemporalAdjusters
+import java.util.Locale
+
+private val Accent = Color(0xFFFF385C)
+private val Ink = Color(0xFF222222)
+private val Muted = Color(0xFF6A6A6A)
+private val Soft = Color(0xFFF7F7F7)
+enum class CalendarMode(val label: String) { DAY("日"), WEEK("周"), MONTH("月"), YEAR("年") }
+
+class CalendarViewModel(application: Application) : AndroidViewModel(application) {
+    private val store = EventStore(application)
+    var events by mutableStateOf(store.load().ifEmpty { listOf(sampleEvent()) }); private set
+    var selectedDate by mutableStateOf(LocalDate.now())
+    var mode by mutableStateOf(CalendarMode.DAY)
+    var preview by mutableStateOf<List<CalendarEvent>>(emptyList()); private set
+    var loading by mutableStateOf(false); private set
+    var chatLoading by mutableStateOf(false); private set
+    var chatMessages by mutableStateOf(listOf(ChatMessage("assistant", "告诉我你想安排什么吧，比如“周五下午三点和小林喝咖啡”。"))); private set
+    var error by mutableStateOf<String?>(null); private set
+    var settings by mutableStateOf(store.settings()); private set
+
+    fun importImage(uri: Uri) = viewModelScope.launch {
+        loading = true; error = null
+        runCatching { AiScheduleClient(getApplication()).extract(uri, settings) }
+            .onSuccess { preview = it; if (it.isEmpty()) error = "图片中没有识别到日程" }
+            .onFailure { error = it.message ?: "识别失败" }
+        loading = false
+    }
+    fun confirmPreview() {
+        events = (events + preview).distinctBy { "${it.title}-${it.start}" }.sortedBy { it.start }
+        store.save(events); preview.forEach { scheduleReminder(getApplication(), it) }
+        CalendarWidgetProvider.updateAll(getApplication()); preview = emptyList()
+    }
+    fun dismissPreview() { preview = emptyList() }
+    fun sendChat(text: String) = viewModelScope.launch {
+        if (text.isBlank() || chatLoading) return@launch
+        chatMessages = chatMessages + ChatMessage("user", text.trim())
+        chatLoading = true
+        runCatching { AiScheduleClient(getApplication()).talk(chatMessages, settings) }
+            .onSuccess { reply ->
+                chatMessages = chatMessages + ChatMessage("assistant", reply.text)
+                if (reply.events.isNotEmpty()) preview = reply.events
+            }
+            .onFailure { chatMessages = chatMessages + ChatMessage("assistant", "刚才没有听清：${it.message ?: "模型连接失败"}") }
+        chatLoading = false
+    }
+    fun clearChat() { chatMessages = listOf(ChatMessage("assistant", "新的安排想从哪里开始？")) }
+    fun clearError() { error = null }
+    fun updateSettings(value: ModelSettings) { settings = value; store.saveSettings(value) }
+    fun today() { selectedDate = LocalDate.now() }
+    fun move(delta: Long) { selectedDate = when (mode) {
+        CalendarMode.DAY -> selectedDate.plusDays(delta); CalendarMode.WEEK -> selectedDate.plusWeeks(delta)
+        CalendarMode.MONTH -> selectedDate.plusMonths(delta); CalendarMode.YEAR -> selectedDate.plusYears(delta)
+    } }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= 33 && ActivityCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+        }
+        setContent { MishuTheme { CalendarApp() } }
+    }
+}
+
+@Composable private fun MishuTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = lightColorScheme(primary = Accent, background = Color.White, surface = Color.White,
+        onPrimary = Color.White, onBackground = Ink, onSurface = Ink), content = content)
+}
+
+@Composable fun CalendarApp(vm: CalendarViewModel = viewModel()) {
+    var showSettings by remember { mutableStateOf(false) }
+    var showActions by remember { mutableStateOf(false) }
+    var showChat by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { it?.let(vm::importImage) }
+    LaunchedEffect(vm.preview.isNotEmpty()) { if (vm.preview.isNotEmpty()) showChat = false }
+    Scaffold(containerColor = Color.White,
+        topBar = { CalendarTopBar(vm, onSettings = { showSettings = true }) },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(onClick = { showActions = true }, containerColor = Accent,
+                contentColor = Color.White, icon = { Icon(Icons.Default.AutoAwesome, null) }, text = { Text("AI 排程") })
+        }) { padding ->
+        Column(Modifier.padding(padding).fillMaxSize()) {
+            ModeTabs(vm.mode) { vm.mode = it }
+            when (vm.mode) {
+                CalendarMode.DAY -> DayView(vm.selectedDate, vm.events)
+                CalendarMode.WEEK -> WeekView(vm.selectedDate, vm.events) { vm.selectedDate = it; vm.mode = CalendarMode.DAY }
+                CalendarMode.MONTH -> MonthView(vm.selectedDate, vm.events) { vm.selectedDate = it; vm.mode = CalendarMode.DAY }
+                CalendarMode.YEAR -> YearView(vm.selectedDate, vm.events) { vm.selectedDate = it; vm.mode = CalendarMode.MONTH }
+            }
+        }
+    }
+    if (vm.loading) LoadingDialog()
+    if (vm.preview.isNotEmpty()) PreviewDialog(vm.preview, vm::confirmPreview, vm::dismissPreview)
+    vm.error?.let { ErrorDialog(it, vm::clearError) }
+    if (showSettings) SettingsDialog(vm.settings, { vm.updateSettings(it); showSettings = false }, { showSettings = false })
+    if (showActions) ScheduleActionsDialog(
+        photo = { showActions = false; picker.launch("image/*") },
+        chat = { showActions = false; showChat = true },
+        dismiss = { showActions = false }
+    )
+    if (showChat) ChatScheduleDialog(vm.chatMessages, vm.chatLoading, vm::sendChat, vm::clearChat) { showChat = false }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun CalendarTopBar(vm: CalendarViewModel, onSettings: () -> Unit) {
+    TopAppBar(title = {
+        Column { Text(titleFor(vm.selectedDate, vm.mode), fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+            Text(if (vm.selectedDate == LocalDate.now()) "今天" else vm.selectedDate.format(DateTimeFormatter.ofPattern("EEEE", Locale.CHINA)), color = Muted, fontSize = 12.sp) }
+    }, navigationIcon = { IconButton(vm::today) { Icon(Icons.Default.Today, "回到今天") } }, actions = {
+        IconButton({ vm.move(-1) }) { Icon(Icons.Default.ChevronLeft, "上一个") }
+        IconButton({ vm.move(1) }) { Icon(Icons.Default.ChevronRight, "下一个") }
+        IconButton(onSettings) { Icon(Icons.Default.Settings, "模型设置") }
+    }, colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White))
+}
+
+private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
+    CalendarMode.DAY -> date.format(DateTimeFormatter.ofPattern("M月d日")); CalendarMode.WEEK -> "${date.monthValue}月 · 第${date.get(java.time.temporal.WeekFields.ISO.weekOfWeekBasedYear())}周"
+    CalendarMode.MONTH -> date.format(DateTimeFormatter.ofPattern("yyyy年 M月")); CalendarMode.YEAR -> "${date.year}年"
+}
+
+@Composable private fun ModeTabs(selected: CalendarMode, onSelect: (CalendarMode) -> Unit) {
+    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth().background(Soft, RoundedCornerShape(999.dp)).padding(4.dp)) {
+        CalendarMode.entries.forEach { mode ->
+            Box(Modifier.weight(1f).background(if (selected == mode) Color.White else Color.Transparent, RoundedCornerShape(999.dp))
+                .clickable { onSelect(mode) }.padding(vertical = 9.dp), contentAlignment = Alignment.Center) {
+                Text(mode.label, fontWeight = if (selected == mode) FontWeight.SemiBold else FontWeight.Normal, color = if (selected == mode) Ink else Muted)
+            }
+        }
+    }
+}
+
+@Composable private fun DayView(date: LocalDate, events: List<CalendarEvent>) {
+    val dayEvents = events.filter { it.start.toLocalDate() == date }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 100.dp)) {
+        if (dayEvents.isEmpty()) item { EmptyState("今天还没有安排", "点“图片排程”，把截图或邀请函交给小秘") }
+        items(dayEvents) { EventCard(it) }
+        items((0..23).filter { hour -> dayEvents.none { it.start.hour == hour } }) { hour ->
+            Row(Modifier.fillMaxWidth().height(42.dp), verticalAlignment = Alignment.Top) {
+                Text("%02d:00".format(hour), color = Muted, fontSize = 11.sp, modifier = Modifier.width(50.dp))
+                HorizontalDivider(color = Color(0xFFEBEBEB))
+            }
+        }
+    }
+}
+
+@Composable private fun EventCard(event: CalendarEvent) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Text(event.start.format(DateTimeFormatter.ofPattern("HH:mm")), color = Muted, fontSize = 12.sp, modifier = Modifier.width(50.dp).padding(top = 12.dp))
+        Column(Modifier.weight(1f).background(Color(0xFFFFEEF1), RoundedCornerShape(14.dp)).padding(14.dp)) {
+            Text(event.title, fontWeight = FontWeight.SemiBold)
+            Text("${event.start.format(DateTimeFormatter.ofPattern("HH:mm"))} – ${event.end.format(DateTimeFormatter.ofPattern("HH:mm"))}", color = Muted, fontSize = 13.sp)
+            if (event.location.isNotBlank()) Text("📍 ${event.location}", color = Muted, fontSize = 13.sp)
+            if (event.notes.isNotBlank()) Text(event.notes, color = Muted, fontSize = 13.sp, maxLines = 2)
+        }
+    }
+}
+
+@Composable private fun WeekView(date: LocalDate, events: List<CalendarEvent>, open: (LocalDate) -> Unit) {
+    val monday = date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    LazyColumn(contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 100.dp)) {
+        items((0L..6L).map(monday::plusDays)) { day ->
+            val list = events.filter { it.start.toLocalDate() == day }
+            Row(Modifier.fillMaxWidth().clickable { open(day) }.padding(vertical = 10.dp)) {
+                Column(Modifier.width(58.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(day.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.CHINA), color = Muted, fontSize = 12.sp)
+                    Box(Modifier.size(36.dp).background(if (day == LocalDate.now()) Accent else Color.Transparent, CircleShape), contentAlignment = Alignment.Center) {
+                        Text("${day.dayOfMonth}", color = if (day == LocalDate.now()) Color.White else Ink, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Column(Modifier.weight(1f)) { if (list.isEmpty()) Text("空闲", color = Color(0xFFAAAAAA), modifier = Modifier.padding(10.dp))
+                    list.forEach { Text("${it.start.format(DateTimeFormatter.ofPattern("HH:mm"))}  ${it.title}", Modifier.fillMaxWidth().padding(10.dp).background(Color(0xFFFFEEF1), RoundedCornerShape(8.dp)).padding(8.dp), fontSize = 13.sp) } }
+            }
+            HorizontalDivider(color = Color(0xFFEBEBEB))
+        }
+    }
+}
+
+@Composable private fun MonthView(date: LocalDate, events: List<CalendarEvent>, open: (LocalDate) -> Unit) {
+    val first = date.withDayOfMonth(1); val start = first.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    Column(Modifier.padding(horizontal = 12.dp)) {
+        Row(Modifier.fillMaxWidth()) { listOf("一","二","三","四","五","六","日").forEach { Text(it, Modifier.weight(1f).padding(8.dp), textAlign = TextAlign.Center, color = Muted, fontSize = 12.sp) } }
+        repeat(6) { week -> Row(Modifier.fillMaxWidth()) {
+            repeat(7) { dow -> val day = start.plusDays((week * 7 + dow).toLong()); val count = events.count { it.start.toLocalDate() == day }
+                val cellColor = when {
+                    count > 0 -> Color(0xFFFFEEF1)
+                    day.month == date.month -> Color(0xFFF7F7F7)
+                    else -> Color.Transparent
+                }
+                Column(Modifier.weight(1f).height(70.dp).padding(3.dp).background(cellColor, RoundedCornerShape(10.dp)).clickable { open(day) }.padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.size(30.dp).background(if (day == LocalDate.now()) Accent else Color.Transparent, CircleShape), contentAlignment = Alignment.Center) {
+                        Text("${day.dayOfMonth}", color = when { day == LocalDate.now() -> Color.White; day.month != date.month -> Color(0xFFBBBBBB); else -> Ink }, fontSize = 13.sp) }
+                    if (count > 0) { Box(Modifier.padding(top = 4.dp).size(6.dp).background(Accent, CircleShape)); Text("${count}项", fontSize = 9.sp, color = Muted) }
+                }
+            }
+        } }
+    }
+}
+
+@Composable private fun YearView(date: LocalDate, events: List<CalendarEvent>, open: (LocalDate) -> Unit) {
+    LazyColumn(contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 100.dp)) { items((1..12).chunked(3)) { row ->
+        Row(Modifier.fillMaxWidth()) { row.forEach { month ->
+            val count = events.count { it.start.year == date.year && it.start.monthValue == month }
+            Column(Modifier.weight(1f).padding(6.dp).background(Soft, RoundedCornerShape(14.dp)).clickable { open(LocalDate.of(date.year, month, 1)) }.padding(14.dp)) {
+                Text("${month}月", fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(14.dp)); Text(if (count == 0) "空闲" else "$count 个行程", color = if (count == 0) Muted else Accent, fontSize = 13.sp)
+            }
+        }; repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+    } }
+}
+}
+
+@Composable private fun EmptyState(title: String, subtitle: String) { Column(Modifier.fillMaxWidth().padding(vertical = 58.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    Icon(Icons.Default.EventAvailable, null, tint = Accent, modifier = Modifier.size(44.dp)); Spacer(Modifier.height(12.dp)); Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold); Text(subtitle, color = Muted, textAlign = TextAlign.Center, modifier = Modifier.padding(10.dp)) } }
+
+@Composable private fun LoadingDialog() = AlertDialog(onDismissRequest = {}, confirmButton = {}, title = { Text("小秘正在看图…") }, text = { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(28.dp), color = Accent); Spacer(Modifier.width(14.dp)); Text("识别日期、时间和地点，完成后模型会自动卸载。") } })
+
+@Composable private fun ScheduleActionsDialog(photo: () -> Unit, chat: () -> Unit, dismiss: () -> Unit) = AlertDialog(
+    onDismissRequest = dismiss,
+    title = { Text("让小秘帮你排程") },
+    text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        ScheduleAction(Icons.Default.PhotoCamera, "照片排程", "上传截图、海报或邀请函", photo)
+        ScheduleAction(Icons.Default.ChatBubble, "对话排程", "像聊天一样告诉我你的安排", chat)
+        Text("两种方式都会先让你确认，再保存并设置 10 分钟前提醒。", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
+    } },
+    confirmButton = {}, dismissButton = { TextButton(dismiss) { Text("取消") } }
+)
+
+@Composable private fun ScheduleAction(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().background(Soft, RoundedCornerShape(14.dp)).clickable(onClick = onClick).padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp).background(Color(0xFFFFE8ED), CircleShape), contentAlignment = Alignment.Center) { Icon(icon, null, tint = Accent) }
+        Spacer(Modifier.width(14.dp)); Column { Text(title, fontWeight = FontWeight.SemiBold); Text(subtitle, color = Muted, fontSize = 13.sp) }
+        Spacer(Modifier.weight(1f)); Icon(Icons.Default.ChevronRight, null, tint = Muted)
+    }
+}
+
+@Composable private fun ChatScheduleDialog(messages: List<ChatMessage>, loading: Boolean, send: (String) -> Unit, clear: () -> Unit, dismiss: () -> Unit) {
+    var input by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    LaunchedEffect(messages.size, loading) { if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex) }
+    AlertDialog(onDismissRequest = dismiss,
+        title = { Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) { Text("对话排程"); Text("小秘会在信息不完整时继续问你", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Normal) }
+            IconButton(clear) { Icon(Icons.Default.Refresh, "重新对话") }
+        } },
+        text = { Column(Modifier.fillMaxWidth()) {
+            LazyColumn(Modifier.fillMaxWidth().height(360.dp), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 6.dp)) {
+                items(messages) { message -> ChatBubble(message) }
+                if (loading) item { Row(Modifier.background(Soft, RoundedCornerShape(14.dp)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Accent); Spacer(Modifier.width(8.dp)); Text("小秘正在想…", color = Muted, fontSize = 13.sp)
+                } }
+            }
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(value = input, onValueChange = { input = it }, modifier = Modifier.fillMaxWidth(), enabled = !loading,
+                placeholder = { Text("例如：明天下午见客户") }, maxLines = 3, shape = RoundedCornerShape(14.dp),
+                trailingIcon = { IconButton(onClick = { val text = input; if (text.isNotBlank()) { input = ""; send(text) } }, enabled = input.isNotBlank() && !loading) {
+                    Icon(Icons.AutoMirrored.Filled.Send, "发送", tint = if (input.isNotBlank() && !loading) Accent else Muted)
+                } })
+        } },
+        confirmButton = {}, dismissButton = { TextButton(dismiss) { Text("关闭") } }
+    )
+}
+
+@Composable private fun ChatBubble(message: ChatMessage) {
+    val user = message.role == "user"
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
+        Text(message.text, color = if (user) Color.White else Ink, fontSize = 14.sp,
+            modifier = Modifier.widthIn(max = 260.dp).background(if (user) Accent else Soft, RoundedCornerShape(14.dp)).padding(horizontal = 14.dp, vertical = 11.dp))
+    }
+}
+
+@Composable private fun PreviewDialog(events: List<CalendarEvent>, confirm: () -> Unit, dismiss: () -> Unit) = AlertDialog(onDismissRequest = dismiss,
+    title = { Text("确认 AI 排程") }, text = { LazyColumn(Modifier.heightIn(max = 420.dp)) { items(events) { e -> Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) { Text(e.title, fontWeight = FontWeight.SemiBold); Text(e.start.format(DateTimeFormatter.ofPattern("yyyy年M月d日 HH:mm")), color = Muted); if(e.location.isNotBlank()) Text(e.location, color = Muted) }; HorizontalDivider() } } },
+    confirmButton = { Button(confirm, colors = ButtonDefaults.buttonColors(containerColor = Accent)) { Text("保存 ${events.size} 项") } }, dismissButton = { TextButton(dismiss) { Text("取消") } })
+
+@Composable private fun ErrorDialog(message: String, dismiss: () -> Unit) = AlertDialog(onDismissRequest = dismiss, title = { Text("没有排好") }, text = { Text(message) }, confirmButton = { TextButton(dismiss) { Text("知道了") } })
+
+@Composable private fun SettingsDialog(initial: ModelSettings, save: (ModelSettings) -> Unit, dismiss: () -> Unit) {
+    var url by remember { mutableStateOf(initial.baseUrl) }; var model by remember { mutableStateOf(initial.model) }; var key by remember { mutableStateOf(initial.apiKey) }
+    AlertDialog(onDismissRequest = dismiss, title = { Text("AI 模型设置") }, text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        OutlinedTextField(url, { url = it }, label = { Text("服务地址") }, singleLine = true)
+        OutlinedTextField(model, { model = it }, label = { Text("视觉模型") }, singleLine = true)
+        OutlinedTextField(key, { key = it }, label = { Text("API Key（Ollama 留空）") }, singleLine = true)
+        Text("Ollama 会在每次识别后以 keep_alive: 0 自动释放模型。真机需填写电脑的局域网 IP。", color = Muted, fontSize = 12.sp)
+    } }, confirmButton = { Button({ save(ModelSettings(url, model, key)) }, colors = ButtonDefaults.buttonColors(containerColor = Accent)) { Text("保存") } }, dismissButton = { TextButton(dismiss) { Text("取消") } })
+}

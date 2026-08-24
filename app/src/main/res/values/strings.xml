@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">小秘日历</string>
+    <string name="widget_description">查看今日行程或切换为月历</string>
+    <string name="widget_agenda_title">今日行程</string>
+    <string name="widget_sample_date">8月25日 · 周二</string>
+    <string name="widget_month">月历</string>
+    <string name="widget_empty">今天没有安排\n交给小秘一点事情吧</string>
+</resources>
