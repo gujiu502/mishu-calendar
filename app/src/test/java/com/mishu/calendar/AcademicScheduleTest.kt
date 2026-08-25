@@ -69,6 +69,80 @@ class AcademicScheduleTest {
     }
 
     @Test
+    fun parsesBothAcademicCalendarSemestersIntoCorrectGregorianYears() {
+        val text = """
+            國立臺北科技大學 115 學年度第 1 學期行事曆
+            週次 1 2 3 (8/1)115 學年度第 1 學期開始
+            (12/28-116/1/8)彈性學習週
+            國立臺北科技大學 115 學年度第 2 學期行事曆
+            小年夜 4 除夕 5 春節 6 (2/1)115 學年度第 2 學期開始 (6/7-6/11)期末考試
+        """.trimIndent()
+
+        val events = AcademicCalendarParser.parseCalendarEvents(listOf(text))
+
+        assertEquals(4, events.size)
+        assertEquals(LocalDateTime.parse("2026-08-01T00:00:00"), events[0].start)
+        assertEquals(LocalDateTime.parse("2027-01-09T00:00:00"), events[1].end)
+        assertEquals(LocalDateTime.parse("2027-02-01T00:00:00"), events[2].start)
+        assertEquals(LocalDateTime.parse("2027-06-12T00:00:00"), events[3].end)
+    }
+
+    @Test
+    fun parsesCalendarDateMarkerWithPdfLayoutWhitespace() {
+        val text = """
+            國立臺北科技大學 115 學年度第 1 學期行事曆
+            (10/2 6 )光復節補假
+        """.trimIndent()
+
+        val events = AcademicCalendarParser.parseCalendarEvents(listOf(text))
+
+        assertEquals(1, events.size)
+        assertEquals(LocalDateTime.parse("2026-10-26T00:00:00"), events.single().start)
+        assertEquals("光復節補假", events.single().title)
+    }
+
+    @Test
+    fun restoresCalendarDateMarkerWhoseOpeningParenthesisMovedToAnotherPdfLine() {
+        val text = """
+            國立臺北科技大學 115 學年度第 1 學期行事曆
+            (10/25)光復節
+            10/26)光復節補假
+            復節 (
+            補假
+            八 光
+            25 26 27 28 29 30 31 (10/31)校慶慶祝大會暨園遊會
+        """.trimIndent()
+
+        val events = AcademicCalendarParser.parseCalendarEvents(listOf(text))
+        val recovered = events.single { it.start.toLocalDate() == LocalDate.of(2026, 10, 26) }
+
+        assertEquals("光復節補假", recovered.title)
+    }
+
+    @Test
+    fun selectsRequestedSemesterAndOnlyExplicitNoClassDateFromSavedCalendar() {
+        val saved = listOf(
+            event("開學暨註冊截止日", "2026-09-07T00:00:00"),
+            event("期末考試", "2026-12-18T00:00:00"),
+            event("開學正式上課、註冊截止日", "2027-02-22T00:00:00"),
+            CalendarEvent(
+                title = "運動會(3/24 全校停課)",
+                start = LocalDateTime.parse("2027-03-23T00:00:00"),
+                end = LocalDateTime.parse("2027-03-25T00:00:00")
+            ),
+            event("期末考試", "2027-06-07T00:00:00")
+        )
+
+        val term = requireNotNull(
+            AcademicCalendarParser.parseScheduledEvents(saved, TimetableIdentity(academicYearRoc = 115, semester = 2))
+        )
+
+        assertEquals(LocalDate.of(2027, 2, 22), term.firstClassDate)
+        assertEquals(LocalDate.of(2027, 6, 6), term.lastClassDate)
+        assertEquals(setOf(LocalDate.of(2027, 3, 24)), term.excludedDates)
+    }
+
+    @Test
     fun expandsKnownWeeklyTimetableToEveryActualClassDay() {
         val excluded = setOf(
             LocalDate.of(2026, 9, 25),

@@ -54,9 +54,13 @@ class AiScheduleClient(private val context: Context) {
 
     suspend fun extract(uri: Uri, settings: ModelSettings): List<CalendarEvent> = withContext(Dispatchers.IO) {
         val document = loadDocument(uri)
+        if (document.isPdf) {
+            val calendarEvents = AcademicCalendarParser.parseCalendarEvents(listOf(document.text))
+            if (calendarEvents.isNotEmpty()) return@withContext calendarEvents
+        }
         document.images.flatMapIndexed { index, image ->
             extractBatch(listOf(image), settings, document.isPdf, index + 1, document.images.size)
-        }.distinctBy { "${it.title}-${it.start}-${it.end}-${it.location}" }
+        }.distinctBy { "${it.title}-${it.start}-${it.end}-${it.location}" }.sortedBy { it.start }
     }
 
     private fun extractBatch(
@@ -70,7 +74,7 @@ class AiScheduleClient(private val context: Context) {
             val lastPage = firstPage + images.lastIndex
             "这些图片依次来自同一份 PDF 的第 $firstPage 至 $lastPage 页（共 $totalPages 页）"
         } else "这是一张用户选择的图片"
-        val prompt = """你是私人秘书。$source。读取其中的全部日程，结合今天 ${java.time.LocalDate.now()}，输出严格 JSON 数组，不要 markdown。每项字段：title,start,end,location,notes。start/end 必须是 yyyy-MM-dd'T'HH:mm:ss；没有结束时间则结束为开始后1小时；跨页重复的日程只输出一次；不要凭空创造内容。"""
+        val prompt = """你是私人秘书。$source。读取其中的全部日程，结合今天 ${java.time.LocalDate.now()}，输出严格 JSON 数组，不要 markdown。每项字段：title,start,end,location,notes。start/end 必须是 yyyy-MM-dd'T'HH:mm:ss；没有结束时间则结束为开始后1小时；跨页重复的日程只输出一次；不要凭空创造内容。文件若使用民国年或学年度，必须以民国年加 1911 换算：例如 115 学年度第 1 学期是 2026 年 8 月至 2027 年 1 月，第 2 学期是 2027 年 2 月至 7 月，不能套用当前年份。"""
         val isOllama = settings.apiKey.isBlank() && !settings.baseUrl.contains("/v1")
         val body = if (isOllama) ollamaBody(settings.model, prompt, images) else openAiBody(settings.model, prompt, images)
         val path = if (isOllama) "/api/chat" else "/v1/chat/completions"
@@ -92,6 +96,7 @@ class AiScheduleClient(private val context: Context) {
         scheduledEvents: List<CalendarEvent>
     ): ChatReply = withContext(Dispatchers.IO) {
         createSemesterSchedule(history, settings, scheduledEvents)?.let { return@withContext it }
+        createAcademicCalendarSchedule(history, scheduledEvents)?.let { return@withContext it }
         val calendarContext = if (scheduledEvents.isEmpty()) "当前日历没有已保存的记录。" else {
             scheduledEvents.sortedBy { it.start }.take(MAX_SCHEDULE_CONTEXT).joinToString(
                 prefix = "当前日历已保存以下记录；这就是已经完成的查询结果，直接依据它回答并避免创建重复项：\n",
@@ -111,6 +116,7 @@ class AiScheduleClient(private val context: Context) {
 $calendarContext
 按用户的文字要求解释、总结、比较或提取附件内容。用户消息中可能包含手机本地抽取的 PDF 文字，images 字段则是当前需要视觉读取的附件页面，必须直接使用，不能要求用户再次提供附件。当用户要求说明、解释、总结或查看附件时，直接给出具体内容和重点，不能只复述请求，也不能反问是否需要详细信息，此时 events 必须是空数组。
 用户询问已有日程时，当前记录已经完整写在上方，必须在本次 reply 直接列出或归纳实际记录，events 返回空数组。正确输出示例：{"reply":"你已保存：$calendarReplyExample","events":[]}。禁止回答“正在查询”“请稍等”，也不能声称要调用其他工具。
+文件若使用民国年或学年度，必须以民国年加 1911 换算；例如 115 学年度第 1 学期是 2026 年 8 月至 2027 年 1 月，第 2 学期是 2027 年 2 月至 7 月，不能套用当前年份。
 只有用户明确要求创建、安排或加入日历，并且日期、开始时间和事项都明确时，才在 events 返回日程；信息不完整时在 reply 自然追问，events 返回空数组。对于课表或其他每周重复事项，不要只建立第一天，也不要手写列出每周的每一项：每个不同的上课时段输出一个事件，设置 repeatWeekly=true、repeatUntil=学期最后上课日期，并把停课日期放进 excludeDates。若附件和对话都无法确定 repeatUntil，先在 reply 追问学期结束日期，events 返回空数组。不要重复已确认或已保存的日程。
 严格输出 JSON 对象，不要 markdown，结构为：{"reply":"针对用户的自然语言回答","events":[{"title":"具体日程名称","start":"第一次发生时间 yyyy-MM-dd'T'HH:mm:ss","end":"第一次结束时间 yyyy-MM-dd'T'HH:mm:ss","location":"具体地点或空字符串","notes":"补充信息或空字符串","repeatWeekly":false,"repeatUntil":"每周重复事项的最后日期 yyyy-MM-dd 或空字符串","excludeDates":["不上课日期 yyyy-MM-dd"]}]}。没有结束时间则按一小时。"""
         val isOllama = settings.apiKey.isBlank() && !settings.baseUrl.contains("/v1")
@@ -202,11 +208,7 @@ $calendarContext
         scheduledEvents: List<CalendarEvent>
     ): ChatReply? {
         val lastUser = history.lastOrNull { it.role == "user" } ?: return null
-        val intent = lastUser.text.replace(Regex("""\s+"""), "").lowercase(Locale.ROOT)
-        val wantsCalendar = listOf(
-            "加入日历", "加入行事历", "加入行事曆", "排程", "排好", "安排", "addtocalendar", "schedule"
-        ).any(intent::contains)
-        if (!wantsCalendar) return null
+        if (!hasSchedulingIntent(lastUser.text)) return null
 
         val documents = history.flatMap { message ->
             message.attachments.map { attachment -> attachment to loadDocument(attachment.uri) }
@@ -228,7 +230,7 @@ $calendarContext
             }
             ?: return ChatReply("我已读到课表，但还无法确定它属于哪一个学年度与学期，请补充学年度和第几学期。", emptyList())
         val attachmentTerm = AcademicCalendarParser.parse(documents.map { it.second.text }, identity)
-        val savedTerm = AcademicCalendarParser.parseScheduledEvents(scheduledEvents)
+        val savedTerm = AcademicCalendarParser.parseScheduledEvents(scheduledEvents, identity)
         val term = attachmentTerm
             ?: savedTerm
             ?: return ChatReply(
@@ -267,6 +269,35 @@ $calendarContext
             "已结合校历附件和已保存记录，把 ${slots.size} 个每周课程时段展开为 ${expandedEvents.size} 个实际上课日；其中 ${newEvents.size} 项尚未保存，并已排除 ${term.excludedDates.size} 个停课或补假日期。请先检查预览再保存。",
             newEvents
         )
+    }
+
+    private fun createAcademicCalendarSchedule(
+        history: List<ChatMessage>,
+        scheduledEvents: List<CalendarEvent>
+    ): ChatReply? {
+        val lastUser = history.lastOrNull { it.role == "user" } ?: return null
+        if (!hasSchedulingIntent(lastUser.text)) return null
+        val texts = history.flatMap { message ->
+            message.attachments.map { attachment -> loadDocument(attachment.uri).text }
+        }
+        val parsedEvents = AcademicCalendarParser.parseCalendarEvents(texts)
+        if (parsedEvents.isEmpty()) return null
+        val existingKeys = scheduledEvents.mapTo(mutableSetOf()) { "${it.title}-${it.start}" }
+        val newEvents = parsedEvents.filter { existingKeys.add("${it.title}-${it.start}") }
+        if (newEvents.isEmpty()) {
+            return ChatReply("这份行事历的 ${parsedEvents.size} 项都已经保存在日历里，不需要重复添加。", emptyList())
+        }
+        return ChatReply(
+            "已从行事历文字层确定读出 ${parsedEvents.size} 项，日期从 ${parsedEvents.first().start.toLocalDate()} 到 ${parsedEvents.last().start.toLocalDate()}；其中 ${newEvents.size} 项尚未保存。民国年与两个学期已经换算为正确公历年份，请先检查预览。",
+            newEvents
+        )
+    }
+
+    private fun hasSchedulingIntent(text: String): Boolean {
+        val normalized = text.replace(Regex("""\s+"""), "").lowercase(Locale.ROOT)
+        return listOf(
+            "加入日历", "加入行事历", "加入行事曆", "排程", "排好", "安排", "addtocalendar", "schedule"
+        ).any(normalized::contains)
     }
 
     private fun readPeriodTimes(image: EncodedImage, settings: ModelSettings): Map<String, PeriodTime> {

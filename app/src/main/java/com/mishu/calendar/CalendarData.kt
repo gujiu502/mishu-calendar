@@ -7,7 +7,6 @@ import android.content.Intent
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
-import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.util.UUID
@@ -73,7 +72,14 @@ fun scheduleReminder(context: Context, event: CalendarEvent) {
     } else alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
 }
 
-fun sampleEvent() = CalendarEvent(
-    title = "欢迎使用小秘日历", start = LocalDate.now().atTime(9, 30),
-    end = LocalDate.now().atTime(10, 0), notes = "点右下角相机按钮，上传行程图片"
-)
+fun cancelReminder(context: Context, event: CalendarEvent) {
+    val intent = Intent(context, ReminderReceiver::class.java)
+    val pending = PendingIntent.getBroadcast(
+        context,
+        event.id.hashCode(),
+        intent,
+        PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+    ) ?: return
+    context.getSystemService(AlarmManager::class.java).cancel(pending)
+    pending.cancel()
+}

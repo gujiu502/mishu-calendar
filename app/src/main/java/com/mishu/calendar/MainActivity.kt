@@ -54,7 +54,7 @@ enum class CalendarMode(val label: String) { DAY("日"), WEEK("周"), MONTH("月
 
 class CalendarViewModel(application: Application) : AndroidViewModel(application) {
     private val store = EventStore(application)
-    var events by mutableStateOf(store.load().ifEmpty { listOf(sampleEvent()) }); private set
+    var events by mutableStateOf(store.load()); private set
     var selectedDate by mutableStateOf(LocalDate.now())
     var mode by mutableStateOf(CalendarMode.DAY)
     var preview by mutableStateOf<List<CalendarEvent>>(emptyList()); private set
@@ -83,6 +83,19 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
         CalendarWidgetProvider.updateAll(getApplication()); preview = emptyList()
     }
     fun dismissPreview() { preview = emptyList() }
+    fun deleteEvent(event: CalendarEvent) {
+        if (events.none { it.id == event.id }) return
+        cancelReminder(getApplication(), event)
+        events = events.filterNot { it.id == event.id }
+        store.save(events)
+        CalendarWidgetProvider.updateAll(getApplication())
+    }
+    fun deleteAllEvents() {
+        events.forEach { cancelReminder(getApplication(), it) }
+        events = emptyList()
+        store.save(events)
+        CalendarWidgetProvider.updateAll(getApplication())
+    }
     fun addChatAttachments(uris: List<Uri>) {
         val existing = pendingChatAttachments.map { it.uri }.toSet()
         val newUris = uris.distinct().filterNot(existing::contains)
@@ -155,11 +168,13 @@ class MainActivity : ComponentActivity() {
     var showSettings by remember { mutableStateOf(false) }
     var showActions by remember { mutableStateOf(false) }
     var showChat by remember { mutableStateOf(false) }
+    var showDeleteAll by remember { mutableStateOf(false) }
+    var deleteTarget by remember { mutableStateOf<CalendarEvent?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::importScheduleFile) }
     val chatAttachmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), vm::addChatAttachments)
     LaunchedEffect(vm.preview.isNotEmpty()) { if (vm.preview.isNotEmpty()) showChat = false }
     Scaffold(containerColor = Color.White,
-        topBar = { CalendarTopBar(vm, onSettings = { showSettings = true }) },
+        topBar = { CalendarTopBar(vm, onSettings = { showSettings = true }, onDeleteAll = { showDeleteAll = true }) },
         floatingActionButton = {
             ExtendedFloatingActionButton(onClick = { showActions = true }, containerColor = Accent,
                 contentColor = Color.White, icon = { Icon(Icons.Default.AutoAwesome, null) }, text = { Text("AI 排程") })
@@ -167,7 +182,7 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.padding(padding).fillMaxSize()) {
             ModeTabs(vm.mode) { vm.mode = it }
             when (vm.mode) {
-                CalendarMode.DAY -> DayView(vm.selectedDate, vm.events)
+                CalendarMode.DAY -> DayView(vm.selectedDate, vm.events) { deleteTarget = it }
                 CalendarMode.WEEK -> WeekView(vm.selectedDate, vm.events) { vm.selectedDate = it; vm.mode = CalendarMode.DAY }
                 CalendarMode.MONTH -> MonthView(vm.selectedDate, vm.events) { vm.selectedDate = it; vm.mode = CalendarMode.DAY }
                 CalendarMode.YEAR -> YearView(vm.selectedDate, vm.events) { vm.selectedDate = it; vm.mode = CalendarMode.MONTH }
@@ -193,16 +208,29 @@ class MainActivity : ComponentActivity() {
         clear = vm::clearChat,
         dismiss = { showChat = false }
     )
+    deleteTarget?.let { event ->
+        DeleteEventDialog(
+            event = event,
+            confirm = { vm.deleteEvent(event); deleteTarget = null },
+            dismiss = { deleteTarget = null }
+        )
+    }
+    if (showDeleteAll) DeleteAllEventsDialog(
+        count = vm.events.size,
+        confirm = { vm.deleteAllEvents(); showDeleteAll = false },
+        dismiss = { showDeleteAll = false }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun CalendarTopBar(vm: CalendarViewModel, onSettings: () -> Unit) {
+@Composable private fun CalendarTopBar(vm: CalendarViewModel, onSettings: () -> Unit, onDeleteAll: () -> Unit) {
     TopAppBar(title = {
         Column { Text(titleFor(vm.selectedDate, vm.mode), fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             Text(if (vm.selectedDate == LocalDate.now()) "今天" else vm.selectedDate.format(DateTimeFormatter.ofPattern("EEEE", Locale.CHINA)), color = Muted, fontSize = 12.sp) }
     }, navigationIcon = { IconButton(vm::today) { Icon(Icons.Default.Today, "回到今天") } }, actions = {
         IconButton({ vm.move(-1) }) { Icon(Icons.Default.ChevronLeft, "上一个") }
         IconButton({ vm.move(1) }) { Icon(Icons.Default.ChevronRight, "下一个") }
+        IconButton(onDeleteAll, enabled = vm.events.isNotEmpty()) { Icon(Icons.Default.DeleteSweep, "删除全部日程") }
         IconButton(onSettings) { Icon(Icons.Default.Settings, "模型设置") }
     }, colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White))
 }
@@ -223,11 +251,11 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
     }
 }
 
-@Composable private fun DayView(date: LocalDate, events: List<CalendarEvent>) {
+@Composable private fun DayView(date: LocalDate, events: List<CalendarEvent>, delete: (CalendarEvent) -> Unit) {
     val dayEvents = events.filter { it.start.toLocalDate() == date }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 100.dp)) {
         if (dayEvents.isEmpty()) item { EmptyState("今天还没有安排", "点“图片 / PDF 排程”，把截图、邀请函或 PDF 交给小秘") }
-        items(dayEvents) { EventCard(it) }
+        items(dayEvents, key = { it.id }) { EventCard(it, delete) }
         items((0..23).filter { hour -> dayEvents.none { it.start.hour == hour } }) { hour ->
             Row(Modifier.fillMaxWidth().height(42.dp), verticalAlignment = Alignment.Top) {
                 Text("%02d:00".format(hour), color = Muted, fontSize = 11.sp, modifier = Modifier.width(50.dp))
@@ -237,11 +265,16 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
     }
 }
 
-@Composable private fun EventCard(event: CalendarEvent) {
+@Composable private fun EventCard(event: CalendarEvent, delete: (CalendarEvent) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Text(event.start.format(DateTimeFormatter.ofPattern("HH:mm")), color = Muted, fontSize = 12.sp, modifier = Modifier.width(50.dp).padding(top = 12.dp))
         Column(Modifier.weight(1f).background(Color(0xFFFFEEF1), RoundedCornerShape(14.dp)).padding(14.dp)) {
-            Text(event.title, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(event.title, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                IconButton(onClick = { delete(event) }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.DeleteOutline, "删除 ${event.title}", tint = Muted, modifier = Modifier.size(18.dp))
+                }
+            }
             Text("${event.start.format(DateTimeFormatter.ofPattern("HH:mm"))} – ${event.end.format(DateTimeFormatter.ofPattern("HH:mm"))}", color = Muted, fontSize = 13.sp)
             if (event.location.isNotBlank()) Text("📍 ${event.location}", color = Muted, fontSize = 13.sp)
             if (event.notes.isNotBlank()) Text(event.notes, color = Muted, fontSize = 13.sp, maxLines = 2)
@@ -397,6 +430,22 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
 @Composable private fun PreviewDialog(events: List<CalendarEvent>, confirm: () -> Unit, dismiss: () -> Unit) = AlertDialog(onDismissRequest = dismiss,
     title = { Text("确认 AI 排程") }, text = { LazyColumn(Modifier.heightIn(max = 420.dp)) { items(events) { e -> Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) { Text(e.title, fontWeight = FontWeight.SemiBold); Text(e.start.format(DateTimeFormatter.ofPattern("yyyy年M月d日 HH:mm")), color = Muted); if(e.location.isNotBlank()) Text(e.location, color = Muted) }; HorizontalDivider() } } },
     confirmButton = { Button(confirm, colors = ButtonDefaults.buttonColors(containerColor = Accent)) { Text("保存 ${events.size} 项") } }, dismissButton = { TextButton(dismiss) { Text("取消") } })
+
+@Composable private fun DeleteEventDialog(event: CalendarEvent, confirm: () -> Unit, dismiss: () -> Unit) = AlertDialog(
+    onDismissRequest = dismiss,
+    title = { Text("删除这项日程？") },
+    text = { Text("${event.start.format(DateTimeFormatter.ofPattern("yyyy年M月d日 HH:mm"))} · ${event.title}\n删除后也会取消对应提醒。") },
+    confirmButton = { Button(confirm, colors = ButtonDefaults.buttonColors(containerColor = Accent)) { Text("删除") } },
+    dismissButton = { TextButton(dismiss) { Text("保留") } }
+)
+
+@Composable private fun DeleteAllEventsDialog(count: Int, confirm: () -> Unit, dismiss: () -> Unit) = AlertDialog(
+    onDismissRequest = dismiss,
+    title = { Text("删除全部日程？") },
+    text = { Text("将永久删除当前保存的 $count 项日程，并取消它们的提醒。此操作无法撤销。") },
+    confirmButton = { Button(confirm, colors = ButtonDefaults.buttonColors(containerColor = Accent)) { Text("全部删除") } },
+    dismissButton = { TextButton(dismiss) { Text("取消") } }
+)
 
 @Composable private fun ErrorDialog(message: String, dismiss: () -> Unit) = AlertDialog(onDismissRequest = dismiss, title = { Text("没有排好") }, text = { Text(message) }, confirmButton = { TextButton(dismiss) { Text("知道了") } })
 

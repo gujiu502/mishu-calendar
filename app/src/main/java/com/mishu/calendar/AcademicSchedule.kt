@@ -23,8 +23,21 @@ internal data class WeeklyCourseSlot(
 )
 
 internal object AcademicCalendarParser {
+    private const val CALENDAR_DATE_PATTERN =
+        """\d{1,3}\s*/\s*\d{1,2}(?:\s*[-–—]\s*(?:\d{1,3}\s*/\s*)?\d{1,2}\s*/\s*\d{1,2})?"""
     private val identityPattern = Regex("""(\d{2,3})[學学]年度第?([12一二])[學学]期.*?[課课]表""")
+    private val calendarHeaderPattern = Regex(
+        """(\d{2,3})\s*[學学]年度第?\s*([12一二])\s*[學学]期(?:行事[曆历]|行政[曆历])"""
+    )
+    private val datedCalendarEntryPattern = Regex(
+        """(?m)\(($CALENDAR_DATE_PATTERN)\s*\)\s*(.*?)(?=\($CALENDAR_DATE_PATTERN\s*\)\s*|\r?$)"""
+    )
+    private val calendarDateMarkerWhitespacePattern = Regex("""\(([\d\s/–—-]+)\)""")
+    private val calendarDateMarkerMissingOpeningPattern = Regex(
+        """(?m)^(\s*)($CALENDAR_DATE_PATTERN)\s*\)"""
+    )
     private val entryPattern = Regex("""\(([^)]+)\)([^()]*)""")
+    private val explicitNoClassDatePattern = Regex("""(\d{1,2}/\d{1,2})\s*全校停[課课]""")
     private val holidayKeywords = listOf(
         "放假", "補假", "停課", "中秋", "教師節", "國慶日", "光復節", "行憲紀念日",
         "開國紀念日", "和平紀念日", "兒童節", "清明節", "勞動節", "端午節",
@@ -34,12 +47,52 @@ internal object AcademicCalendarParser {
     fun detectTimetableIdentity(text: String): TimetableIdentity? {
         val compact = text.replace(Regex("""\s+"""), "")
         val match = identityPattern.find(compact) ?: return null
-        val semester = when (match.groupValues[2]) {
-            "1", "一" -> 1
-            "2", "二" -> 2
-            else -> return null
-        }
+        val semester = parseSemester(match.groupValues[2]) ?: return null
         return TimetableIdentity(match.groupValues[1].toInt(), semester)
+    }
+
+    fun parseCalendarEvents(texts: List<String>): List<CalendarEvent> {
+        val source = texts.joinToString("\n")
+        val headers = calendarHeaderPattern.findAll(source).toList()
+        return headers.flatMapIndexed { index, header ->
+            val semester = parseSemester(header.groupValues[2]) ?: return@flatMapIndexed emptyList()
+            val identity = TimetableIdentity(header.groupValues[1].toInt(), semester)
+            val sectionStart = header.range.last + 1
+            val sectionEnd = headers.getOrNull(index + 1)?.range?.first ?: source.length
+            val rawSection = source.substring(sectionStart, sectionEnd)
+            val normalizedMarkers = calendarDateMarkerWhitespacePattern.replace(
+                rawSection
+            ) { marker ->
+                "(${marker.groupValues[1].replace(Regex("""\s+"""), "")})"
+            }
+            val section = calendarDateMarkerMissingOpeningPattern.replace(normalizedMarkers) { marker ->
+                val date = marker.groupValues[2].replace(Regex("""\s+"""), "")
+                "${marker.groupValues[1]}($date)"
+            }
+            val primary = datedCalendarEntryPattern.findAll(section).mapNotNull { entry ->
+                val range = parseDateRange(entry.groupValues[1], identity) ?: return@mapNotNull null
+                val title = entry.groupValues[2].replace(Regex("""\s+"""), " ").trim().trimEnd('、')
+                if (title.isBlank()) return@mapNotNull null
+                calendarEvent(title, range, identity)
+            }.toList()
+            val compact = section.replace(Regex("""\s+"""), "")
+            val fallback = entryPattern.findAll(compact).mapNotNull { entry ->
+                val range = parseDateRange(entry.groupValues[1], identity) ?: return@mapNotNull null
+                val title = entry.groupValues[2].trim().trimEnd('、')
+                if (title.isBlank()) return@mapNotNull null
+                calendarEvent(title, range, identity)
+            }.toList()
+            val unmatchedPrimary = primary.groupingBy(::calendarRangeKey).eachCount().toMutableMap()
+            val missingFallback = fallback.filter { event ->
+                val key = calendarRangeKey(event)
+                val remaining = unmatchedPrimary[key] ?: 0
+                if (remaining > 0) {
+                    unmatchedPrimary[key] = remaining - 1
+                    false
+                } else true
+            }
+            primary + missingFallback
+        }.distinctBy { "${it.start}-${it.end}-${it.title}" }.sortedBy { it.start }
     }
 
     fun looksLikeTimetable(text: String): Boolean {
@@ -78,23 +131,23 @@ internal object AcademicCalendarParser {
 
         val excluded = entries.asSequence()
             .filter { entry -> holidayKeywords.any(entry.description::contains) }
-            .flatMap { entry ->
-                generateSequence(entry.range.start) { date ->
-                    date.plusDays(1).takeIf { !it.isAfter(entry.range.endInclusive) }
-                }
-            }
+            .flatMap { entry -> excludedDates(entry.range, entry.description).asSequence() }
             .filter { date -> !date.isBefore(firstClassDate) && !date.isAfter(lastClassDate) }
             .toSet()
         return AcademicTerm(firstClassDate, lastClassDate, excluded)
     }
 
-    fun parseScheduledEvents(events: List<CalendarEvent>): AcademicTerm? {
-        val entries = events.map { event ->
+    fun parseScheduledEvents(events: List<CalendarEvent>, identity: TimetableIdentity? = null): AcademicTerm? {
+        val allEntries = events.map { event ->
             ScheduledCalendarEntry(
                 start = event.start.toLocalDate(),
                 endInclusive = inclusiveEndDate(event),
                 description = "${event.title}\n${event.notes}"
             )
+        }
+        val window = identity?.let(::termWindow)
+        val entries = if (window == null) allEntries else allEntries.filter { entry ->
+            !entry.endInclusive.isBefore(window.start) && !entry.start.isAfter(window.endInclusive)
         }
         val firstClassDate = entries.asSequence()
             .filter { entry -> classStartKeywords.any(entry.description::contains) }
@@ -111,11 +164,7 @@ internal object AcademicCalendarParser {
 
         val excluded = entries.asSequence()
             .filter { entry -> holidayKeywords.any(entry.description::contains) }
-            .flatMap { entry ->
-                generateSequence(entry.start) { date ->
-                    date.plusDays(1).takeIf { !it.isAfter(entry.endInclusive) }
-                }
-            }
+            .flatMap { entry -> excludedDates(entry.start..entry.endInclusive, entry.description).asSequence() }
             .filter { date -> !date.isBefore(firstClassDate) && !date.isAfter(lastClassDate) }
             .toSet()
         return AcademicTerm(firstClassDate, lastClassDate, excluded)
@@ -138,7 +187,7 @@ internal object AcademicCalendarParser {
     }
 
     private fun parseDate(value: String, identity: TimetableIdentity): LocalDate? {
-        val numbers = value.split('/').mapNotNull(String::toIntOrNull)
+        val numbers = value.split('/').map(String::trim).mapNotNull(String::toIntOrNull)
         val academicYear = identity.academicYearRoc + 1911
         val (year, month, day) = when (numbers.size) {
             2 -> {
@@ -152,6 +201,49 @@ internal object AcademicCalendarParser {
             else -> return null
         }
         return runCatching { LocalDate.of(year, month, day) }.getOrNull()
+    }
+
+    private fun calendarEvent(
+        title: String,
+        range: ClosedRange<LocalDate>,
+        identity: TimetableIdentity
+    ) = CalendarEvent(
+        title = title,
+        start = range.start.atStartOfDay(),
+        end = range.endInclusive.plusDays(1).atStartOfDay(),
+        notes = "${identity.academicYearRoc}學年度第${identity.semester}學期行事曆"
+    )
+
+    private fun calendarRangeKey(event: CalendarEvent) = "${event.start}|${event.end}"
+
+    private fun excludedDates(range: ClosedRange<LocalDate>, description: String): List<LocalDate> {
+        val explicit = explicitNoClassDatePattern.findAll(description).mapNotNull { match ->
+            val (month, day) = match.groupValues[1].split('/').mapNotNull(String::toIntOrNull)
+                .takeIf { it.size == 2 } ?: return@mapNotNull null
+            (range.start.year - 1..range.endInclusive.year + 1).asSequence()
+                .mapNotNull { year -> runCatching { LocalDate.of(year, month, day) }.getOrNull() }
+                .firstOrNull { date -> date >= range.start && date <= range.endInclusive }
+        }.toList()
+        return explicit.ifEmpty {
+            generateSequence(range.start) { date ->
+                date.plusDays(1).takeIf { !it.isAfter(range.endInclusive) }
+            }.toList()
+        }
+    }
+
+    private fun termWindow(identity: TimetableIdentity): ClosedRange<LocalDate> {
+        val academicYear = identity.academicYearRoc + 1911
+        return if (identity.semester == 1) {
+            LocalDate.of(academicYear, 7, 1)..LocalDate.of(academicYear + 1, 1, 31)
+        } else {
+            LocalDate.of(academicYear + 1, 1, 1)..LocalDate.of(academicYear + 1, 7, 31)
+        }
+    }
+
+    private fun parseSemester(value: String): Int? = when (value) {
+        "1", "一" -> 1
+        "2", "二" -> 2
+        else -> null
     }
 
     private data class CalendarEntry(val range: ClosedRange<LocalDate>, val description: String)
