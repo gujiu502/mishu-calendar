@@ -2,9 +2,12 @@ package com.mishu.calendar
 
 import android.Manifest
 import android.app.Application
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,6 +31,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
@@ -45,6 +49,7 @@ private val Accent = Color(0xFFFF385C)
 private val Ink = Color(0xFF222222)
 private val Muted = Color(0xFF6A6A6A)
 private val Soft = Color(0xFFF7F7F7)
+private const val MAX_CHAT_ATTACHMENTS = 4
 enum class CalendarMode(val label: String) { DAY("日"), WEEK("周"), MONTH("月"), YEAR("年") }
 
 class CalendarViewModel(application: Application) : AndroidViewModel(application) {
@@ -56,6 +61,7 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
     var loading by mutableStateOf(false); private set
     var chatLoading by mutableStateOf(false); private set
     var chatMessages by mutableStateOf(listOf(ChatMessage("assistant", "告诉我你想安排什么吧，比如“周五下午三点和小林喝咖啡”。"))); private set
+    var pendingChatAttachments by mutableStateOf<List<ChatAttachment>>(emptyList()); private set
     var error by mutableStateOf<String?>(null); private set
     var settings by mutableStateOf(store.settings()); private set
 
@@ -63,28 +69,64 @@ class CalendarViewModel(application: Application) : AndroidViewModel(application
         loading = true; error = null
         runCatching { AiScheduleClient(getApplication()).extract(uri, settings) }
             .onSuccess { preview = it; if (it.isEmpty()) error = "文件中没有识别到日程" }
-            .onFailure { error = it.message ?: "识别失败" }
+            .onFailure {
+                Log.e("MishuCalendar", "Schedule file import failed", it)
+                error = "识别失败：${it.message?.trim().takeUnless(String?::isNullOrBlank) ?: it.javaClass.simpleName}"
+            }
         loading = false
     }
     fun confirmPreview() {
-        events = (events + preview).distinctBy { "${it.title}-${it.start}" }.sortedBy { it.start }
-        store.save(events); preview.forEach { scheduleReminder(getApplication(), it) }
+        val existingKeys = events.mapTo(mutableSetOf()) { "${it.title}-${it.start}" }
+        val newEvents = preview.filter { existingKeys.add("${it.title}-${it.start}") }
+        events = (events + newEvents).sortedBy { it.start }
+        store.save(events); newEvents.forEach { scheduleReminder(getApplication(), it) }
         CalendarWidgetProvider.updateAll(getApplication()); preview = emptyList()
     }
     fun dismissPreview() { preview = emptyList() }
+    fun addChatAttachments(uris: List<Uri>) {
+        val existing = pendingChatAttachments.map { it.uri }.toSet()
+        val newUris = uris.distinct().filterNot(existing::contains)
+        val available = (MAX_CHAT_ATTACHMENTS - pendingChatAttachments.size).coerceAtLeast(0)
+        if (newUris.size > available) error = "一次最多添加 $MAX_CHAT_ATTACHMENTS 个图片或 PDF 文件"
+        val resolver = getApplication<Application>().contentResolver
+        val added = newUris.take(available).map { uri ->
+            runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            } ?: if (resolver.getType(uri) == "application/pdf") "PDF 文件" else "图片"
+            ChatAttachment(uri, name)
+        }
+        pendingChatAttachments = pendingChatAttachments + added
+    }
+    fun removeChatAttachment(attachment: ChatAttachment) {
+        pendingChatAttachments = pendingChatAttachments - attachment
+    }
     fun sendChat(text: String) = viewModelScope.launch {
-        if (text.isBlank() || chatLoading) return@launch
-        chatMessages = chatMessages + ChatMessage("user", text.trim())
+        if ((text.isBlank() && pendingChatAttachments.isEmpty()) || chatLoading) return@launch
+        val message = ChatMessage(
+            role = "user",
+            text = text.trim().ifBlank { "请阅读并说明附件内容。" },
+            attachments = pendingChatAttachments
+        )
+        pendingChatAttachments = emptyList()
+        chatMessages = chatMessages + message
         chatLoading = true
-        runCatching { AiScheduleClient(getApplication()).talk(chatMessages, settings) }
+        runCatching { AiScheduleClient(getApplication()).talk(chatMessages, settings, events) }
             .onSuccess { reply ->
                 chatMessages = chatMessages + ChatMessage("assistant", reply.text)
-                if (reply.events.isNotEmpty()) preview = reply.events
+                if (reply.events.isNotEmpty()) preview = reply.events.distinctBy { "${it.title}-${it.start}" }
             }
-            .onFailure { chatMessages = chatMessages + ChatMessage("assistant", "刚才没有听清：${it.message ?: "模型连接失败"}") }
+            .onFailure {
+                Log.e("MishuCalendar", "Chat request failed", it)
+                val reason = it.message?.trim().takeUnless(String?::isNullOrBlank) ?: it.javaClass.simpleName
+                chatMessages = chatMessages + ChatMessage("assistant", "刚才没有处理好：$reason")
+            }
         chatLoading = false
     }
-    fun clearChat() { chatMessages = listOf(ChatMessage("assistant", "新的安排想从哪里开始？")) }
+    fun clearChat() {
+        chatMessages = listOf(ChatMessage("assistant", "新的安排或文件，想从哪里开始？"))
+        pendingChatAttachments = emptyList()
+    }
     fun clearError() { error = null }
     fun updateSettings(value: ModelSettings) { settings = value; store.saveSettings(value) }
     fun today() { selectedDate = LocalDate.now() }
@@ -114,6 +156,7 @@ class MainActivity : ComponentActivity() {
     var showActions by remember { mutableStateOf(false) }
     var showChat by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::importScheduleFile) }
+    val chatAttachmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), vm::addChatAttachments)
     LaunchedEffect(vm.preview.isNotEmpty()) { if (vm.preview.isNotEmpty()) showChat = false }
     Scaffold(containerColor = Color.White,
         topBar = { CalendarTopBar(vm, onSettings = { showSettings = true }) },
@@ -140,7 +183,16 @@ class MainActivity : ComponentActivity() {
         chat = { showActions = false; showChat = true },
         dismiss = { showActions = false }
     )
-    if (showChat) ChatScheduleDialog(vm.chatMessages, vm.chatLoading, vm::sendChat, vm::clearChat) { showChat = false }
+    if (showChat) ChatScheduleDialog(
+        messages = vm.chatMessages,
+        attachments = vm.pendingChatAttachments,
+        loading = vm.chatLoading,
+        attach = { chatAttachmentPicker.launch(arrayOf("image/*", "application/pdf")) },
+        removeAttachment = vm::removeChatAttachment,
+        send = vm::sendChat,
+        clear = vm::clearChat,
+        dismiss = { showChat = false }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -260,7 +312,7 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
     title = { Text("让小秘帮你排程") },
     text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         ScheduleAction(Icons.Default.UploadFile, "图片 / PDF 排程", "上传截图、海报、邀请函或 PDF", file)
-        ScheduleAction(Icons.Default.ChatBubble, "对话排程", "像聊天一样告诉我你的安排", chat)
+        ScheduleAction(Icons.Default.ChatBubble, "对话与文件", "聊天排程，也能上传图片或 PDF 说明", chat)
         Text("两种方式都会先让你确认，再保存并设置 10 分钟前提醒。", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
     } },
     confirmButton = {}, dismissButton = { TextButton(dismiss) { Text("取消") } }
@@ -274,27 +326,50 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
     }
 }
 
-@Composable private fun ChatScheduleDialog(messages: List<ChatMessage>, loading: Boolean, send: (String) -> Unit, clear: () -> Unit, dismiss: () -> Unit) {
+@Composable private fun ChatScheduleDialog(
+    messages: List<ChatMessage>,
+    attachments: List<ChatAttachment>,
+    loading: Boolean,
+    attach: () -> Unit,
+    removeAttachment: (ChatAttachment) -> Unit,
+    send: (String) -> Unit,
+    clear: () -> Unit,
+    dismiss: () -> Unit
+) {
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val canSend = (input.isNotBlank() || attachments.isNotEmpty()) && !loading
     LaunchedEffect(messages.size, loading) { if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex) }
     AlertDialog(onDismissRequest = dismiss,
         title = { Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) { Text("对话排程"); Text("小秘会在信息不完整时继续问你", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Normal) }
+            Column(Modifier.weight(1f)) { Text("对话与文件"); Text("可上传图片 / PDF，继续说明或排程", color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Normal) }
             IconButton(clear) { Icon(Icons.Default.Refresh, "重新对话") }
         } },
         text = { Column(Modifier.fillMaxWidth()) {
-            LazyColumn(Modifier.fillMaxWidth().height(360.dp), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 6.dp)) {
+            LazyColumn(Modifier.fillMaxWidth().height(330.dp), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 6.dp)) {
                 items(messages) { message -> ChatBubble(message) }
                 if (loading) item { Row(Modifier.background(Soft, RoundedCornerShape(14.dp)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Accent); Spacer(Modifier.width(8.dp)); Text("小秘正在想…", color = Muted, fontSize = 13.sp)
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Accent); Spacer(Modifier.width(8.dp)); Text("小秘正在阅读和思考…", color = Muted, fontSize = 13.sp)
                 } }
             }
             Spacer(Modifier.height(10.dp))
+            attachments.forEach { attachment ->
+                InputChip(
+                    selected = false,
+                    onClick = { removeAttachment(attachment) },
+                    label = { Text(attachment.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingIcon = { Icon(if (attachment.name.endsWith(".pdf", true)) Icons.Default.PictureAsPdf else Icons.Default.Image, null, Modifier.size(18.dp)) },
+                    trailingIcon = { Icon(Icons.Default.Close, "移除 ${attachment.name}", Modifier.size(16.dp)) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             OutlinedTextField(value = input, onValueChange = { input = it }, modifier = Modifier.fillMaxWidth(), enabled = !loading,
-                placeholder = { Text("例如：明天下午见客户") }, maxLines = 3, shape = RoundedCornerShape(14.dp),
-                trailingIcon = { IconButton(onClick = { val text = input; if (text.isNotBlank()) { input = ""; send(text) } }, enabled = input.isNotBlank() && !loading) {
-                    Icon(Icons.AutoMirrored.Filled.Send, "发送", tint = if (input.isNotBlank() && !loading) Accent else Muted)
+                placeholder = { Text("例如：说明这份 PDF，或把时间排进日历") }, maxLines = 3, shape = RoundedCornerShape(14.dp),
+                leadingIcon = { IconButton(onClick = attach, enabled = !loading && attachments.size < MAX_CHAT_ATTACHMENTS) {
+                    Icon(Icons.Default.AttachFile, "添加图片或 PDF", tint = if (!loading) Accent else Muted)
+                } },
+                trailingIcon = { IconButton(onClick = { val text = input; input = ""; send(text) }, enabled = canSend) {
+                    Icon(Icons.AutoMirrored.Filled.Send, "发送", tint = if (canSend) Accent else Muted)
                 } })
         } },
         confirmButton = {}, dismissButton = { TextButton(dismiss) { Text("关闭") } }
@@ -304,8 +379,18 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
 @Composable private fun ChatBubble(message: ChatMessage) {
     val user = message.role == "user"
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
-        Text(message.text, color = if (user) Color.White else Ink, fontSize = 14.sp,
-            modifier = Modifier.widthIn(max = 260.dp).background(if (user) Accent else Soft, RoundedCornerShape(14.dp)).padding(horizontal = 14.dp, vertical = 11.dp))
+        Column(Modifier.widthIn(max = 280.dp).background(if (user) Accent else Soft, RoundedCornerShape(14.dp)).padding(horizontal = 14.dp, vertical = 11.dp)) {
+            message.attachments.forEach { attachment ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(if (attachment.name.endsWith(".pdf", true)) Icons.Default.PictureAsPdf else Icons.Default.Image, null,
+                        tint = if (user) Color.White else Accent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(attachment.name, color = if (user) Color.White else Ink, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Spacer(Modifier.height(5.dp))
+            }
+            Text(message.text, color = if (user) Color.White else Ink, fontSize = 14.sp)
+        }
     }
 }
 

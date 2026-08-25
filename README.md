@@ -9,9 +9,10 @@
 以下截图来自 Android 真机。
 
 <p align="center">
-  <img src="docs/screenshots/ai-schedule.png" width="30%" alt="照片和对话两种 AI 排程方式" />
-  <img src="docs/screenshots/chat-schedule.png" width="30%" alt="对话排程界面" />
-  <img src="docs/screenshots/month-view.png" width="30%" alt="淡色日期月历" />
+  <img src="docs/screenshots/ai-schedule.png" width="23%" alt="图片 PDF 与对话文件两种 AI 排程方式" />
+  <img src="docs/screenshots/chat-schedule.png" width="23%" alt="在对话中同时附加课表与校历 PDF" />
+  <img src="docs/screenshots/semester-schedule.png" width="23%" alt="整学期 204 项课程的确认预览" />
+  <img src="docs/screenshots/month-view.png" width="23%" alt="淡色日期月历" />
 </p>
 
 ## 功能
@@ -19,6 +20,10 @@
 - 默认进入当天日历，支持日、周、月、年视图
 - 图片 / PDF 排程：识别截图、海报、邀请函，并在手机本地逐页渲染 PDF 后提取日程
 - 单个 PDF 最多 20 页，每页独立识别后统一去重预览，避免跨页内容混合
+- 对话与文件：一次最多附加 4 个图片或 PDF，并可继续用文字要求说明、总结或排程
+- 对话可读取已经保存在应用中的日程，直接回答查询并过滤重复事件
+- 校历与课表可以同时上传或分开提供；先保存的校历记录也能供之后上传的课表使用
+- 课表会确定性展开为整学期每个实际上课日，并排除校历中的停课、补假和节假日
 - 对话排程：信息不足时继续追问，信息完整后生成结构化行程
 - AI 结果先预览确认，再写入本地日历
 - 行程开始前 10 分钟发送本地通知
@@ -69,5 +74,5 @@ adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 ## 隐私说明
 
 - 日程保存在 Android 应用私有存储中
-- 图片以及由 PDF 本地渲染出的页面图片只发送到用户在设置中选择的模型服务
+- PDF 的文字层在手机本地提取，页面也在手机本地渲染；图片和需要视觉读取的页面只发送到用户在设置中选择的模型服务
 - 仓库不包含 API Key、个人日程或设备调试数据
