@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 data class ModelSettings(val baseUrl: String, val model: String, val apiKey: String = "")
+internal const val MODEL_RESPONSE_WAIT_MINUTES = 10L
 data class ChatAttachment(val uri: Uri, val name: String)
 data class ChatMessage(val role: String, val text: String, val attachments: List<ChatAttachment> = emptyList())
 data class ChatReply(val text: String, val events: List<CalendarEvent>)
@@ -50,7 +51,11 @@ private data class TimetableLayout(val periodsImage: EncodedImage, val blocks: L
 
 class AiScheduleClient(private val context: Context) {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS).readTimeout(3, TimeUnit.MINUTES).build()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(1, TimeUnit.MINUTES)
+        .readTimeout(MODEL_RESPONSE_WAIT_MINUTES, TimeUnit.MINUTES)
+        .callTimeout(MODEL_RESPONSE_WAIT_MINUTES + 2, TimeUnit.MINUTES)
+        .build()
 
     suspend fun extract(uri: Uri, settings: ModelSettings): List<CalendarEvent> = withContext(Dispatchers.IO) {
         val document = loadDocument(uri)

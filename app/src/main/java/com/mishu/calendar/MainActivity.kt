@@ -338,7 +338,7 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
 @Composable private fun EmptyState(title: String, subtitle: String) { Column(Modifier.fillMaxWidth().padding(vertical = 58.dp), horizontalAlignment = Alignment.CenterHorizontally) {
     Icon(Icons.Default.EventAvailable, null, tint = Accent, modifier = Modifier.size(44.dp)); Spacer(Modifier.height(12.dp)); Text(title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold); Text(subtitle, color = Muted, textAlign = TextAlign.Center, modifier = Modifier.padding(10.dp)) } }
 
-@Composable private fun LoadingDialog() = AlertDialog(onDismissRequest = {}, confirmButton = {}, title = { Text("小秘正在读取文件…") }, text = { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(28.dp), color = Accent); Spacer(Modifier.width(14.dp)); Text("PDF 会在手机本地逐页转成清晰图片，再识别日期、时间和地点。") } })
+@Composable private fun LoadingDialog() = AlertDialog(onDismissRequest = {}, confirmButton = {}, title = { Text("小秘正在读取文件…") }, text = { Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(28.dp), color = Accent); Spacer(Modifier.width(14.dp)); Text("PDF 会在手机本地读取；模型回应最长等待 $MODEL_RESPONSE_WAIT_MINUTES 分钟。") } })
 
 @Composable private fun ScheduleActionsDialog(file: () -> Unit, chat: () -> Unit, dismiss: () -> Unit) = AlertDialog(
     onDismissRequest = dismiss,
@@ -382,7 +382,7 @@ private fun titleFor(date: LocalDate, mode: CalendarMode) = when (mode) {
             LazyColumn(Modifier.fillMaxWidth().height(330.dp), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 6.dp)) {
                 items(messages) { message -> ChatBubble(message) }
                 if (loading) item { Row(Modifier.background(Soft, RoundedCornerShape(14.dp)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Accent); Spacer(Modifier.width(8.dp)); Text("小秘正在阅读和思考…", color = Muted, fontSize = 13.sp)
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Accent); Spacer(Modifier.width(8.dp)); Text("小秘正在阅读和思考…模型回应最长等待 $MODEL_RESPONSE_WAIT_MINUTES 分钟", color = Muted, fontSize = 13.sp)
                 } }
             }
             Spacer(Modifier.height(10.dp))
