@@ -4,16 +4,9 @@
 
 > 当前为可运行的早期版本，数据保存在设备本地。
 
-## 实际界面
+## v0.2.0 独立改版
 
-以下截图来自 Android 真机。
-
-<p align="center">
-  <img src="docs/screenshots/ai-schedule.png" width="23%" alt="图片 PDF 与对话文件两种 AI 排程方式" />
-  <img src="docs/screenshots/chat-schedule.png" width="23%" alt="在对话中同时附加课表与校历 PDF" />
-  <img src="docs/screenshots/semester-schedule.png" width="23%" alt="整学期 204 项课程的确认预览" />
-  <img src="docs/screenshots/month-view.png" width="23%" alt="淡色日期月历" />
-</p>
+四种日历、AI 排程、设置、预览、删除和两种桌面小组件已按 Indigo Diary 重设。生成参考与模拟器验证画面单独交付，不使用私人行程。
 
 ## 功能
 
@@ -29,7 +22,7 @@
 - AI 结果先预览确认，再写入本地日历
 - 支持删除单条日程或经二次确认删除全部日程，删除时同步取消对应提醒
 - 行程开始前 10 分钟发送本地通知
-- 4×2 桌面小部件，可切换今日行程和月历
+- 可调整大小的桌面小部件，可切换今日行程和月历
 - 小部件按当前时间过滤，隐藏已经结束的行程
 - 月历使用淡灰、淡粉和珊瑚红区分普通日期、行程日期和今天
 - 支持 Ollama 及 OpenAI 兼容接口
@@ -72,7 +65,7 @@ adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 
 ## 小部件
 
-在系统的“卡片”或“小部件”中心找到“小秘日历”，添加 4×2 小部件。默认显示今天尚未结束的行程，点击右上角即可切换月历；点击主体打开应用。
+在系统的“卡片”或“小部件”中心找到“小秘日历”，添加小部件（尺寸由桌面启动器决定）。默认显示今天尚未结束的行程，点击右上角即可切换月历；点击主体打开应用。
 
 ## 隐私说明
 

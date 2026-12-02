@@ -17,12 +17,14 @@ import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -57,6 +59,32 @@ class AiScheduleClient(private val context: Context) {
         .callTimeout(MODEL_RESPONSE_WAIT_MINUTES + 2, TimeUnit.MINUTES)
         .build()
 
+    private val callLock = Any()
+    private var activeCall: Call? = null
+    private var cancelled = false
+
+    fun cancel() {
+        synchronized(callLock) {
+            cancelled = true
+            activeCall?.cancel()
+        }
+    }
+
+    private fun execute(request: Request): Triple<Boolean, Int, String> {
+        val call = client.newCall(request)
+        synchronized(callLock) {
+            if (cancelled) throw IOException("cancelled")
+            activeCall = call
+        }
+        try {
+            return call.execute().use {
+                Triple(it.isSuccessful, it.code, if (it.isSuccessful) it.body?.string().orEmpty() else "")
+            }
+        } finally {
+            synchronized(callLock) { if (activeCall === call) activeCall = null }
+        }
+    }
+
     suspend fun extract(uri: Uri, settings: ModelSettings): List<CalendarEvent> = withContext(Dispatchers.IO) {
         val document = loadDocument(uri)
         if (document.isPdf) {
@@ -80,16 +108,13 @@ class AiScheduleClient(private val context: Context) {
             "这些图片依次来自同一份 PDF 的第 $firstPage 至 $lastPage 页（共 $totalPages 页）"
         } else "这是一张用户选择的图片"
         val prompt = """你是私人秘书。$source。读取其中的全部日程，结合今天 ${java.time.LocalDate.now()}，输出严格 JSON 数组，不要 markdown。每项字段：title,start,end,location,notes。start/end 必须是 yyyy-MM-dd'T'HH:mm:ss；没有结束时间则结束为开始后1小时；跨页重复的日程只输出一次；不要凭空创造内容。文件若使用民国年或学年度，必须以民国年加 1911 换算：例如 115 学年度第 1 学期是 2026 年 8 月至 2027 年 1 月，第 2 学期是 2027 年 2 月至 7 月，不能套用当前年份。"""
-        val isOllama = settings.apiKey.isBlank() && !settings.baseUrl.contains("/v1")
+        val isOllama = usesOllama(settings)
         val body = if (isOllama) ollamaBody(settings.model, prompt, images) else openAiBody(settings.model, prompt, images)
-        val path = if (isOllama) "/api/chat" else "/v1/chat/completions"
-        val request = Request.Builder().url(settings.baseUrl.trimEnd('/') + path)
+        val request = Request.Builder().url(modelEndpoint(settings))
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .apply { if (settings.apiKey.isNotBlank()) header("Authorization", "Bearer ${settings.apiKey}") }.build()
-        val (successful, code, raw) = client.newCall(request).execute().use {
-            Triple(it.isSuccessful, it.code, it.body?.string().orEmpty())
-        }
-        if (!successful) error("模型请求失败 $code: ${raw.take(180)}")
+        val (successful, code, raw) = execute(request)
+        if (!successful) error("模型请求失败（HTTP $code）。请检查模型设置。")
         val content = if (isOllama) JSONObject(raw).getJSONObject("message").getString("content")
             else JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
         return parseEvents(content)
@@ -124,7 +149,7 @@ $calendarContext
 文件若使用民国年或学年度，必须以民国年加 1911 换算；例如 115 学年度第 1 学期是 2026 年 8 月至 2027 年 1 月，第 2 学期是 2027 年 2 月至 7 月，不能套用当前年份。
 只有用户明确要求创建、安排或加入日历，并且日期、开始时间和事项都明确时，才在 events 返回日程；信息不完整时在 reply 自然追问，events 返回空数组。对于课表或其他每周重复事项，不要只建立第一天，也不要手写列出每周的每一项：每个不同的上课时段输出一个事件，设置 repeatWeekly=true、repeatUntil=学期最后上课日期，并把停课日期放进 excludeDates。若附件和对话都无法确定 repeatUntil，先在 reply 追问学期结束日期，events 返回空数组。不要重复已确认或已保存的日程。
 严格输出 JSON 对象，不要 markdown，结构为：{"reply":"针对用户的自然语言回答","events":[{"title":"具体日程名称","start":"第一次发生时间 yyyy-MM-dd'T'HH:mm:ss","end":"第一次结束时间 yyyy-MM-dd'T'HH:mm:ss","location":"具体地点或空字符串","notes":"补充信息或空字符串","repeatWeekly":false,"repeatUntil":"每周重复事项的最后日期 yyyy-MM-dd 或空字符串","excludeDates":["不上课日期 yyyy-MM-dd"]}]}。没有结束时间则按一小时。"""
-        val isOllama = settings.apiKey.isBlank() && !settings.baseUrl.contains("/v1")
+        val isOllama = usesOllama(settings)
         val messages = JSONArray().put(JSONObject().put("role", "system").put("content", system))
         val lastUserIndex = history.indexOfLast { it.role == "user" }
         var imageCount = 0
@@ -187,14 +212,11 @@ $calendarContext
                 )))
             } else put("temperature", 0)
         }
-        val path = if (isOllama) "/api/chat" else "/v1/chat/completions"
-        val request = Request.Builder().url(settings.baseUrl.trimEnd('/') + path)
+        val request = Request.Builder().url(modelEndpoint(settings))
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .apply { if (settings.apiKey.isNotBlank()) header("Authorization", "Bearer ${settings.apiKey}") }.build()
-        val (successful, code, raw) = client.newCall(request).execute().use {
-            Triple(it.isSuccessful, it.code, it.body?.string().orEmpty())
-        }
-        if (!successful) error("模型请求失败 $code: ${raw.take(180)}")
+        val (successful, code, raw) = execute(request)
+        if (!successful) error("模型请求失败（HTTP $code）。请检查模型设置。")
         val content = if (isOllama) JSONObject(raw).getJSONObject("message").getString("content")
             else JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
         val obj = JSONObject(cleanJson(content))
@@ -344,18 +366,15 @@ $calendarContext
     }
 
     private fun requestModel(prompt: String, images: List<EncodedImage>, settings: ModelSettings): String {
-        val isOllama = settings.apiKey.isBlank() && !settings.baseUrl.contains("/v1")
+        val isOllama = usesOllama(settings)
         val body = if (isOllama) ollamaBody(settings.model, prompt, images)
             else openAiBody(settings.model, prompt, images)
-        val path = if (isOllama) "/api/chat" else "/v1/chat/completions"
-        val request = Request.Builder().url(settings.baseUrl.trimEnd('/') + path)
+        val request = Request.Builder().url(modelEndpoint(settings))
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .apply { if (settings.apiKey.isNotBlank()) header("Authorization", "Bearer ${settings.apiKey}") }
             .build()
-        val (successful, code, raw) = client.newCall(request).execute().use {
-            Triple(it.isSuccessful, it.code, it.body?.string().orEmpty())
-        }
-        if (!successful) error("模型请求失败 $code: ${raw.take(180)}")
+        val (successful, code, raw) = execute(request)
+        if (!successful) error("模型请求失败（HTTP $code）。请检查模型设置。")
         return if (isOllama) JSONObject(raw).getJSONObject("message").getString("content")
             else JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
     }

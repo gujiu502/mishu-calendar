@@ -12,6 +12,12 @@
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
+        <ImageView
+            android:layout_width="4dp"
+            android:layout_height="26dp" android:importantForAccessibility="no"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/widget_accent_rail" />
+
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
@@ -23,7 +29,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="@string/widget_agenda_title"
-                android:textColor="#222222"
+                android:textColor="#18233A"
                 android:textSize="18sp"
                 android:textStyle="bold" />
 
@@ -33,7 +39,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:text="@string/widget_sample_date"
-                android:textColor="#6A6A6A"
+                android:textColor="#58647B"
                 android:textSize="11sp" />
         </LinearLayout>
 
@@ -43,6 +49,9 @@
             android:layout_height="wrap_content"
             android:background="@drawable/widget_toggle_background"
             android:gravity="center"
+            android:minWidth="54dp"
+            android:minHeight="40dp"
+            android:drawablePadding="4dp"
             android:text="@string/widget_month"
             android:textColor="#FFFFFF"
             android:textSize="12sp"
@@ -65,8 +74,8 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:gravity="center"
-            android:text="@string/widget_empty"
-            android:textColor="#6A6A6A"
+            android:text="@string/widget_empty" android:drawableTop="@drawable/ic_widget_empty" android:drawablePadding="3dp"
+            android:textColor="#58647B"
             android:textSize="13sp" />
     </LinearLayout>
 

@@ -11,8 +11,8 @@ android {
         applicationId = "com.mishu.calendar"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.2.0"
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions {
